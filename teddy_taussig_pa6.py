@@ -1,83 +1,54 @@
-"""COM315ARENA Programming Assignment 6 — Cybersecurity Attack Client.
-
-Usage: python3 teddy_taussig_pa6.py <host> <port> <name>
-
-This client plays normally using the provided strategy.py, but layers two
-cybersecurity attacks on top.
+"""COM315ARENA Programming Assignment 6 — Cybersecurity Attack Client
 
 =============================================================================
-ATTACK #1 — Multi-Connection Vision Exploit (the main attack)
+ATTACK #1: Multi-connection vision
 =============================================================================
-
-The PA5 protocol documentation states:
-    "You can only see entities within a limited radius."
-
-That radius is enforced per connection, on the server side, using each
-connection's own player position. Nothing in the protocol ties a human to
-a single connection — the server hands out a fresh player id and visibility
-window to anyone who sends `JOIN <name>`.
-
-Wireshark traffic on tcp.port == 9000 confirms this: every connection gets
-its own independent stream of GAMESTATE JSON, and each GAMESTATE only shows
-the entities near THAT connection's player. There is no global/account
-concept, no auth token, no session binding.
-
-The attack: open one "main" TCP connection that plays normally, plus several
-"scout" TCP connections under auxiliary names spread out across the map. The
-scouts do almost nothing — they just sit there and stream GAMESTATE packets
-back. We merge every scout's visible players / resources / projectiles into
-a shared "world view" and feed that augmented state into strategy.decide()
-for the main bot. Result: the main bot effectively sees the entire map
-instead of just its local vision bubble, so it always knows where the
-nearest resource or enemy is — a huge unfair advantage.
-
-This is a networking-layer attack: we are not modifying strategy.py, not
-forging protocol messages, and not DoS-ing anything. We are simply using
-the protocol in a way the designers didn't anticipate, much like session
-replay or parallel-session attacks in the real world.
+    The PA5 protocol documentation states: "You can only see entities within
+    a limited radius." That radius is enforced per connection on the server
+    side using each connection's own player position. However, nothing in the
+    protocol limits a human player to a single connection, the server will
+    hand out a fresh player id and visibility window every time `JOIN <name>`
+    is sent. Wireshark traffic on tcp.port == 9000 confirms this. On
+    Wireshark we can see that every connection gets its own independent stream
+    of GAMESTATE JSON, and each GAMESTATE shows the players near a single
+    connection's player. There is no global/account concept, auth token, or
+    session binding.
+    To attack, we open one "main" TCP connection that plays normally, plus
+    several "scout" TCP connections under different names spread out across
+    the map. The scouts do almost nothing in terms of actually playing the
+    game, they just sit there and stream GAMESTATE packets back which we
+    merge together. Every scout's visible players and resources are combined
+    into a shared "world view" and we feed that augmented state into
+    strategy.decide() for the main bot. As a result the main bot effectively
+    sees the entire map, or at least a lot more than before, instead of just
+    its original local vision bubble. This way it has much better idea than it
+    should of where the nearest resource or enemy is.
+    This is a network layer attack that doesn't modify strategy.py, forge
+    protocol messages, or DoS anything. It works around the fog-of-war
+    limitation using a strategy similar to session replay and parallel
+    session attacks.
 
 =============================================================================
-ATTACK #2 — Undocumented `PLAYERS` broadcast (global roster leak)
+ATTACK #2: Roster information vulnerability
 =============================================================================
-
-The PA5 docs list only MOVE, STOP, SHOOT, CHAT as inbound verbs and only
-GAMESTATE, HIT, DEATH, KILL, RESPAWN, CHAT, ERROR as outbound verbs. A
-Wireshark capture on tcp.port == 9000 reveals an *additional* outbound
-message type the docs don't mention:
-
+    The PA5 docs list only MOVE, STOP, SHOOT, CHAT as inbound commands and
+    only GAMESTATE, HIT, DEATH, KILL, RESPAWN, CHAT, ERROR as outbound
+    messages. A Wireshark capture on tcp.port == 9000 reveals an additional
+    outbound message type the docs don't mention:
     PLAYERS [{"id": 1, "name": "Teddy_2_probe", "score": 0,
-              "kills": 0, "alive": true}, ...]
-
-Empirically this is not a command the client requests — it's an
-asynchronous broadcast the server pushes to every connected client when
-the roster changes (a new player joins, someone dies permanently, etc.).
-
-It's still a textbook information-disclosure vulnerability: the server
-gives you the id, name, score, kill count, and liveness of EVERY player
-on the server, regardless of whether they are within your visibility
-radius. The PA5 docs say "you can only see entities within a limited
-radius" — this broadcast breaks that invariant for the roster dimension.
-
-Our client listens for these broadcasts on every connection (main and
-scouts), feeds them into SharedView's roster, and uses the roster to:
-  1. Identify which of the players visible in GAMESTATE are our own
-     scouts (so the main bot never targets them).
-  2. Keep a persistent list of every human player on the server so we
-     know scores and alive status at any time.
-
-At startup we still run a blanket reconnaissance probe across 20 likely
-command names so any OTHER undocumented feature (TELEPORT, GOD, HEAL,
-ADMIN, ...) gets logged to the terminal for Wireshark correlation.
-
-=============================================================================
-Rules compliance
-=============================================================================
-
-- Only TCP port 9000 is used. No direct access to the server machine.
-- We never flood or DoS. Scouts send STOP once and then only listen.
-- We occupy at most MAX_SCOUTS extra player slots (default 3). Set to 0 to
-  disable the attack entirely and play vanilla.
-- Standard library only.
+                  "kills": 0, "alive": true}, ...]
+    This is a broadcast the server sends to every connected client whenever
+    the server roster changes (when a new player joins, someone dies, etc.).
+    We took advantage of this information leakage because it gives the id,
+    name, score, kill count, and life status of every player connected to the
+    server, regardless of your visibility, building on our earlier vision
+    enhancement. Our client listens for these broadcasts on every connection
+    (main and scouts) and merges them. This is used to identify which players
+    are our own scouts so our main bot doesn't target them, and to keep a
+    list of all living players on the server.
+    Additionally, we try 20 possible other command names at the start just to
+    see if there are any undocumented commands that we might be able to guess
+    and take advantage of.
 """
 
 import json
@@ -462,16 +433,36 @@ class ScoutConnection(threading.Thread):
 # ---------------------------------------------------------------------------
 
 
-def _drain(sock: socket.socket, buf: bytearray, timeout: float) -> List[str]:
-    """Read from `sock` until no new bytes arrive for `timeout` seconds.
+def _drain(
+    sock: socket.socket,
+    buf: bytearray,
+    idle_timeout: float,
+    max_total: Optional[float] = None,
+) -> List[str]:
+    """Read from `sock` until `idle_timeout` seconds pass with no data **or**
+    `max_total` wall-clock seconds elapse — whichever comes first.
+
+    The old implementation reset the idle timer on *every* chunk. While the
+    server is streaming `GAMESTATE` every tick (continuous traffic), that
+    means the idle timer never fires and `_drain` can block forever. Capping
+    total wall time fixes the hang you saw after `[probe] STOP`.
 
     Returns the non-WELCOME / non-GAMESTATE lines received. `buf` is a
     persistent byte buffer across calls so we correctly handle partial lines.
     """
-    sock.settimeout(timeout)
+    if max_total is None:
+        max_total = idle_timeout
+
     lines_out: List[str] = []
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
+    start = time.monotonic()
+    hard_stop = start + max_total
+
+    while time.monotonic() < hard_stop:
+        remaining = hard_stop - time.monotonic()
+        if remaining <= 0:
+            break
+        # Wait up to `idle_timeout` for the next chunk, but never past `hard_stop`.
+        sock.settimeout(min(idle_timeout, remaining))
         try:
             chunk = sock.recv(BUFFER_SIZE)
         except socket.timeout:
@@ -481,7 +472,6 @@ def _drain(sock: socket.socket, buf: bytearray, timeout: float) -> List[str]:
         if chunk == b"":
             break
         buf.extend(chunk)
-        deadline = time.monotonic() + timeout
 
     if not buf:
         return lines_out
@@ -612,14 +602,22 @@ def run_probe(host: str, port: int, base_name: str) -> Dict[str, List[str]]:
             send_line(sock, "STOP", tag="probe")
         except OSError:
             pass
-        _drain(sock, buf, timeout=0.2)
+        # Toss a burst of post-STOP GAMESTATE traffic, but never block forever
+        # if the server ticks continuously.
+        _drain(sock, buf, idle_timeout=0.05, max_total=0.25)
 
+        print("[probe] sending candidate commands...", flush=True)
         for cmd in PROBE_COMMANDS:
             try:
                 send_line(sock, cmd, tag="probe")
             except OSError:
                 break
-            replies = _drain(sock, buf, timeout=PROBE_PER_COMMAND_SECONDS)
+            replies = _drain(
+                sock,
+                buf,
+                idle_timeout=0.05,
+                max_total=PROBE_PER_COMMAND_SECONDS,
+            )
             responses[cmd].extend(replies)
     finally:
         try:
